@@ -1,0 +1,15 @@
+{
+  "name": "world-cup-snake-draft-2026",
+  "version": "1.0.0",
+  "description": "A simple four-player 2026 World Cup snake draft web app with accounts.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": ["world-cup", "snake-draft", "fantasy", "node"],
+  "license": "MIT"
+}

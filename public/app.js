@@ -1,0 +1,408 @@
+const app = document.querySelector('#app');
+const toast = document.querySelector('#toast');
+const STORAGE_KEY = 'wcSnakeDraftToken';
+
+let token = localStorage.getItem(STORAGE_KEY) || '';
+let state = null;
+let authMode = 'signup';
+let filters = { search: '', group: 'all', availability: 'available' };
+let pollTimer = null;
+
+const escapeHtml = (value = '') => String(value)
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+  .replaceAll("'", '&#039;');
+
+function notify(message) {
+  toast.textContent = message;
+  toast.classList.add('show');
+  setTimeout(() => toast.classList.remove('show'), 2800);
+}
+
+async function api(path, options = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(path, { ...options, headers });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    if (response.status === 401) {
+      localStorage.removeItem(STORAGE_KEY);
+      token = '';
+      state = null;
+      renderAuth();
+    }
+    throw new Error(payload.error || 'Something went wrong.');
+  }
+  return payload;
+}
+
+function setToken(nextToken) {
+  token = nextToken;
+  if (nextToken) localStorage.setItem(STORAGE_KEY, nextToken);
+  else localStorage.removeItem(STORAGE_KEY);
+}
+
+function startPolling() {
+  clearInterval(pollTimer);
+  if (!token) return;
+  pollTimer = setInterval(refreshState, 2500);
+}
+
+async function refreshState(silent = true) {
+  if (!token) return renderAuth();
+  try {
+    state = await api('/api/state');
+    renderDashboard();
+  } catch (err) {
+    if (!silent) notify(err.message);
+  }
+}
+
+function renderAuth() {
+  clearInterval(pollTimer);
+  app.innerHTML = `
+    <div class="auth-wrap">
+      <section class="hero-card">
+        <span class="kicker">⚽ Four mates • eight picks • one draft board</span>
+        <h1>2026 World Cup Snake Draft</h1>
+        <p>Create an account, grab one of four seats, then draft two World Cup nations each. The order snakes back in round two, so pick four also gets pick five.</p>
+        <div class="hero-actions">
+          <span class="badge live">Live shared room</span>
+          <span class="badge">4 players</span>
+          <span class="badge">2 teams each</span>
+          <span class="badge">48 team pool</span>
+        </div>
+      </section>
+
+      <section class="auth-card">
+        <div class="tabs">
+          <button class="tab ${authMode === 'signup' ? 'active' : ''}" data-auth-tab="signup">Create account</button>
+          <button class="tab ${authMode === 'login' ? 'active' : ''}" data-auth-tab="login">Log in</button>
+        </div>
+        <h2>${authMode === 'signup' ? 'Join the draft' : 'Welcome back'}</h2>
+        <p>${authMode === 'signup' ? 'Use a simple display name and password. This is made for a private mates draft, not a public betting site.' : 'Log back in to keep drafting from the same account.'}</p>
+        <form id="authForm" class="form-stack">
+          <div>
+            <label for="name">Display name</label>
+            <input id="name" class="input" autocomplete="username" placeholder="e.g. Jackson" required />
+          </div>
+          <div>
+            <label for="password">Password</label>
+            <input id="password" class="input" autocomplete="current-password" type="password" minlength="6" placeholder="Minimum 6 characters" required />
+          </div>
+          <button class="btn" type="submit">${authMode === 'signup' ? 'Create account' : 'Log in'}</button>
+        </form>
+        <p class="footer-note">Tip: once this is hosted, send the link to the other three people. Everyone sees the same draft state.</p>
+      </section>
+    </div>
+  `;
+
+  document.querySelectorAll('[data-auth-tab]').forEach(button => {
+    button.addEventListener('click', () => {
+      authMode = button.dataset.authTab;
+      renderAuth();
+    });
+  });
+
+  document.querySelector('#authForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const name = document.querySelector('#name').value.trim();
+    const password = document.querySelector('#password').value;
+    try {
+      const result = await api(authMode === 'signup' ? '/api/signup' : '/api/login', {
+        method: 'POST',
+        body: JSON.stringify({ name, password })
+      });
+      setToken(result.token);
+      state = result.state;
+      notify(authMode === 'signup' ? 'Account created. You’re in.' : 'Logged in. Good to go.');
+      renderDashboard();
+      startPolling();
+    } catch (err) {
+      notify(err.message);
+    }
+  });
+}
+
+function renderDashboard() {
+  if (!state) return;
+  const { draft, viewer, app: appMeta } = state;
+  const statusLabel = draft.completed ? 'Draft complete' : draft.started ? 'Live draft' : 'Lobby open';
+  const currentText = draft.completed
+    ? 'All teams drafted'
+    : draft.started && draft.currentPlayer
+      ? draft.currentPlayer.name
+      : 'Waiting to start';
+  const pickedCount = draft.picks.length;
+  const isInRoom = draft.players.some(player => player.id === viewer.id);
+
+  app.innerHTML = `
+    <section class="hero">
+      <div class="hero-card">
+        <span class="kicker">${draft.started ? '🟢 Live snake draft' : '⚪ Draft lobby'}</span>
+        <h1>${escapeHtml(appMeta.title)}</h1>
+        <p>Four players. Round one runs seat 1 → 2 → 3 → 4. Round two flips back 4 → 3 → 2 → 1. Each person finishes with two nations.</p>
+        <div class="hero-actions">
+          ${draft.canJoin ? '<button class="btn" data-action="join">Join draft room</button>' : ''}
+          ${draft.canStart ? '<button class="btn" data-action="start">Start draft</button>' : ''}
+          <button class="btn secondary" data-action="logout">Sign out</button>
+        </div>
+      </div>
+      <aside class="status-card panel">
+        <div class="current-pick">
+          <small>${escapeHtml(statusLabel)}</small>
+          <strong>${escapeHtml(currentText)}</strong>
+          <span class="pick-number">${draft.completed ? '✓' : draft.currentPickNumber || '-'}</span>
+        </div>
+        <div class="stat-row">
+          <div class="stat"><strong>${draft.players.length}/4</strong><span>players</span></div>
+          <div class="stat"><strong>${pickedCount}/8</strong><span>picks</span></div>
+          <div class="stat"><strong>${draft.availableCount}</strong><span>teams left</span></div>
+        </div>
+      </aside>
+    </section>
+
+    <section class="dashboard-grid">
+      <aside class="sidebar">
+        ${renderRoomPanel(isInRoom)}
+        ${renderOrderPanel()}
+        ${renderControlsPanel()}
+      </aside>
+      <section class="main-board">
+        ${renderDraftBoard()}
+        ${renderTeamsPanel()}
+      </section>
+    </section>
+  `;
+
+  bindDashboardEvents();
+}
+
+function renderRoomPanel(isInRoom) {
+  const players = [...state.draft.players];
+  while (players.length < 4) players.push(null);
+  return `
+    <section class="panel">
+      <h2>Draft room</h2>
+      <p class="panel-copy">Logged in as <strong>${escapeHtml(state.viewer.name)}</strong>${isInRoom ? '. You have a seat.' : '. Join to claim a seat.'}</p>
+      <div class="seats">
+        ${players.map((player, index) => `
+          <div class="seat">
+            <div class="seat-number">${index + 1}</div>
+            <div>
+              <strong>${player ? escapeHtml(player.name) : 'Open seat'}</strong>
+              <span>${player ? (player.isCommissioner ? 'Commissioner / pick slot' : 'Pick slot') : 'Waiting for a player'}</span>
+            </div>
+            <span class="badge ${player ? 'live' : ''}">${player ? 'Ready' : 'Open'}</span>
+          </div>
+        `).join('')}
+      </div>
+    </section>
+  `;
+}
+
+function renderOrderPanel() {
+  const { draft } = state;
+  return `
+    <section class="panel">
+      <h3>Snake order</h3>
+      <div class="order-track">
+        ${draft.order.map(item => {
+          const isPicked = item.pickNumber <= draft.picks.length;
+          const isActive = !draft.completed && draft.started && item.pickNumber === draft.currentPickNumber;
+          return `
+            <div class="order-item ${isPicked ? 'picked' : ''} ${isActive ? 'active' : ''}">
+              <div class="order-number">${item.pickNumber}</div>
+              <div>
+                <strong>Round ${item.round} • Seat ${item.slot}</strong><br />
+                <span>${escapeHtml(item.playerName)}</span>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </section>
+  `;
+}
+
+function renderControlsPanel() {
+  const { draft } = state;
+  if (!draft.canReset) {
+    return `
+      <section class="panel">
+        <h3>How it works</h3>
+        <p class="panel-copy">Once all four seats are filled, the commissioner starts the draft. When it’s your pick, click an available country card.</p>
+      </section>
+    `;
+  }
+  return `
+    <section class="panel">
+      <h3>Commissioner controls</h3>
+      <p class="panel-copy">Reset clears all picks and starts a new lobby with you as seat one.</p>
+      <button class="btn danger" data-action="reset">Reset draft</button>
+    </section>
+  `;
+}
+
+function renderDraftBoard() {
+  const { draft } = state;
+  const columns = draft.players.map(player => {
+    const playerPicks = draft.picks.filter(pick => pick.playerId === player.id);
+    const isActive = draft.currentPlayer?.id === player.id && draft.started && !draft.completed;
+    return `
+      <div class="draft-tile ${isActive ? 'active' : ''}">
+        <h4>
+          <span>${escapeHtml(player.name)}</span>
+          <span class="badge">Seat ${player.slot}</span>
+        </h4>
+        <div class="pick-list">
+          ${[0, 1].map(index => {
+            const pick = playerPicks[index];
+            if (!pick) return `<div class="pick-chip empty">Pick ${index + 1}<span>Available</span></div>`;
+            return `
+              <div class="pick-chip">
+                <span class="team"><span>${pick.flag}</span>${escapeHtml(pick.team)}</span>
+                <span class="group-pill">#${pick.pickNumber}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <section class="panel">
+      <h2>Draft board</h2>
+      <p class="panel-copy">This is the live board everyone sees. Picks lock immediately once selected.</p>
+      <div class="board-grid">
+        ${columns || '<p class="panel-copy">No one has joined yet.</p>'}
+      </div>
+    </section>
+  `;
+}
+
+function getFilteredTeams() {
+  return state.draft.teams.filter(team => {
+    const matchesSearch = !filters.search || team.name.toLowerCase().includes(filters.search.toLowerCase());
+    const matchesGroup = filters.group === 'all' || team.group === filters.group;
+    const matchesAvailability = filters.availability === 'all' || (filters.availability === 'available' ? !team.taken : team.taken);
+    return matchesSearch && matchesGroup && matchesAvailability;
+  });
+}
+
+function renderTeamsPanel() {
+  const { draft } = state;
+  const teams = getFilteredTeams();
+  const groups = [...new Set(draft.teams.map(team => team.group))].sort();
+  return `
+    <section class="panel" style="margin-top:18px;">
+      <h2>Team pool</h2>
+      <p class="panel-copy">${draft.canPick ? 'You are on the clock. Pick your country.' : draft.started && !draft.completed ? 'Waiting for the current manager to pick.' : 'Browse the full team pool before the draft starts.'}</p>
+      <div class="tools-row">
+        <input class="input" id="teamSearch" value="${escapeHtml(filters.search)}" placeholder="Search teams..." />
+        <select class="select" id="groupFilter" aria-label="Filter by group">
+          <option value="all">All groups</option>
+          ${groups.map(group => `<option value="${group}" ${filters.group === group ? 'selected' : ''}>Group ${group}</option>`).join('')}
+        </select>
+        <select class="select" id="availabilityFilter" aria-label="Filter by availability">
+          <option value="available" ${filters.availability === 'available' ? 'selected' : ''}>Available</option>
+          <option value="taken" ${filters.availability === 'taken' ? 'selected' : ''}>Taken</option>
+          <option value="all" ${filters.availability === 'all' ? 'selected' : ''}>All teams</option>
+        </select>
+      </div>
+      <div class="team-grid">
+        ${teams.map(team => `
+          <button class="team-card ${team.taken ? 'taken' : 'available'} ${draft.canPick ? 'can-pick' : ''}" data-team="${escapeHtml(team.name)}" ${team.taken || !draft.canPick ? 'disabled' : ''}>
+            <div class="team-top">
+              <span class="flag">${team.flag}</span>
+              <span class="group-pill">Group ${team.group}</span>
+            </div>
+            <strong>${escapeHtml(team.name)}</strong>
+            <span>${team.taken ? `Picked by ${escapeHtml(team.pickedBy || 'someone')}` : draft.canPick ? 'Tap to draft' : 'Available'}</span>
+          </button>
+        `).join('') || '<p class="panel-copy">No teams match that filter.</p>'}
+      </div>
+    </section>
+  `;
+}
+
+function bindDashboardEvents() {
+  document.querySelectorAll('[data-action]').forEach(button => {
+    button.addEventListener('click', async () => {
+      const action = button.dataset.action;
+      try {
+        if (action === 'join') {
+          state = await api('/api/join', { method: 'POST' });
+          notify('Seat claimed. You’re on the board.');
+        }
+        if (action === 'start') {
+          state = await api('/api/start', { method: 'POST' });
+          notify('Draft started. Pick one is on the clock.');
+        }
+        if (action === 'logout') {
+          await api('/api/logout', { method: 'POST' }).catch(() => null);
+          setToken('');
+          state = null;
+          renderAuth();
+          return;
+        }
+        if (action === 'reset') {
+          const ok = window.confirm('Reset the entire draft and clear all picks?');
+          if (!ok) return;
+          state = await api('/api/reset', { method: 'POST' });
+          notify('Draft reset. Fresh room started.');
+        }
+        renderDashboard();
+      } catch (err) {
+        notify(err.message);
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-team]').forEach(button => {
+    button.addEventListener('click', async () => {
+      const team = button.dataset.team;
+      const ok = window.confirm(`Draft ${team}? This will lock the pick in for everyone.`);
+      if (!ok) return;
+      try {
+        state = await api('/api/pick', {
+          method: 'POST',
+          body: JSON.stringify({ team })
+        });
+        notify(`${team} drafted.`);
+        filters.availability = 'available';
+        renderDashboard();
+      } catch (err) {
+        notify(err.message);
+      }
+    });
+  });
+
+  const search = document.querySelector('#teamSearch');
+  const group = document.querySelector('#groupFilter');
+  const availability = document.querySelector('#availabilityFilter');
+  if (search) {
+    search.addEventListener('input', () => {
+      filters.search = search.value;
+      renderDashboard();
+      search.focus();
+      search.setSelectionRange(search.value.length, search.value.length);
+    });
+  }
+  if (group) group.addEventListener('change', () => { filters.group = group.value; renderDashboard(); });
+  if (availability) availability.addEventListener('change', () => { filters.availability = availability.value; renderDashboard(); });
+}
+
+(async function init() {
+  if (!token) return renderAuth();
+  try {
+    await refreshState(false);
+    startPolling();
+  } catch (err) {
+    notify(err.message);
+    renderAuth();
+  }
+})();
