@@ -78,6 +78,7 @@ function defaultDb() {
     sessions: [],
     draft: {
       players: [],
+      commissionerId: null,
       started: false,
       completed: false,
       picks: [],
@@ -93,23 +94,34 @@ function ensureDb() {
   }
 }
 
+function migrateDb(db) {
+  db.users ||= [];
+  db.sessions ||= [];
+  db.draft ||= defaultDb().draft;
+  db.draft.players ||= [];
+  db.draft.picks ||= [];
+  if (!('commissionerId' in db.draft)) db.draft.commissionerId = db.draft.players[0] || null;
+  db.users.forEach(user => {
+    user.favorites ||= [];
+  });
+  if (!db.draft.commissionerId && db.draft.players.length) {
+    db.draft.commissionerId = db.draft.players[0];
+  }
+  return db;
+}
+
 function readDb() {
   ensureDb();
   const raw = fs.readFileSync(DATA_PATH, 'utf8');
   try {
-    const db = JSON.parse(raw);
-    db.users ||= [];
-    db.sessions ||= [];
-    db.draft ||= defaultDb().draft;
-    db.draft.players ||= [];
-    db.draft.picks ||= [];
-    return db;
+    return migrateDb(JSON.parse(raw));
   } catch (err) {
     throw new Error('Database file is not valid JSON.');
   }
 }
 
 function writeDb(db) {
+  migrateDb(db);
   db.draft.updatedAt = new Date().toISOString();
   fs.writeFileSync(DATA_PATH, JSON.stringify(db, null, 2));
 }
@@ -145,7 +157,7 @@ function parseBody(req) {
 }
 
 function publicUser(user) {
-  return { id: user.id, name: user.name, createdAt: user.createdAt };
+  return { id: user.id, name: user.name, favorites: user.favorites || [], createdAt: user.createdAt };
 }
 
 function createPasswordHash(password, salt = crypto.randomBytes(16).toString('hex')) {
@@ -198,6 +210,8 @@ function snakeOrder(playerCount = MAX_PLAYERS, picksPerPlayer = PICKS_PER_PLAYER
 }
 
 function enrichedState(db, viewer = null) {
+  migrateDb(db);
+  const commissionerId = db.draft.commissionerId || db.draft.players[0] || null;
   const order = snakeOrder(db.draft.players.length || MAX_PLAYERS, PICKS_PER_PLAYER);
   const playerUsers = db.draft.players.map((userId, index) => {
     const user = db.users.find(item => item.id === userId);
@@ -205,10 +219,11 @@ function enrichedState(db, viewer = null) {
       id: userId,
       name: user?.name || 'Unknown player',
       slot: index + 1,
-      isCommissioner: index === 0
+      isCommissioner: userId === commissionerId
     };
   });
   const takenTeams = new Set(db.draft.picks.map(pick => pick.team));
+  const favoriteTeams = new Set(viewer?.favorites || []);
   const currentPickNumber = db.draft.picks.length + 1;
   const currentOrderIndex = order[db.draft.picks.length];
   const currentPlayer = db.draft.started && !db.draft.completed && playerUsers[currentOrderIndex]
@@ -233,11 +248,11 @@ function enrichedState(db, viewer = null) {
   const teams = TEAMS.map(team => ({
     ...team,
     taken: takenTeams.has(team.name),
+    favorite: favoriteTeams.has(team.name),
     pickedBy: picks.find(pick => pick.team === team.name)?.playerName || null
   }));
 
   const viewerPlayer = viewer ? playerUsers.find(player => player.id === viewer.id) : null;
-  const commissionerId = db.draft.players[0] || null;
 
   return {
     app: {
@@ -251,6 +266,7 @@ function enrichedState(db, viewer = null) {
       started: db.draft.started,
       completed: db.draft.completed,
       players: playerUsers,
+      commissionerId,
       currentPickNumber: db.draft.completed ? null : currentPickNumber,
       currentPlayer,
       order: order.map((playerIndex, index) => ({
@@ -266,6 +282,7 @@ function enrichedState(db, viewer = null) {
       canJoin: Boolean(viewer && !viewerPlayer && !db.draft.started && db.draft.players.length < MAX_PLAYERS),
       canStart: Boolean(viewer && !db.draft.started && db.draft.players.length === MAX_PLAYERS && viewer.id === commissionerId),
       canReset: Boolean(viewer && viewer.id === commissionerId),
+      canArrangeOrder: Boolean(viewer && viewer.id === commissionerId && !db.draft.started),
       canPick: Boolean(viewer && currentPlayer && currentPlayer.id === viewer.id)
     }
   };
@@ -317,6 +334,7 @@ async function handleApi(req, res) {
         id: randomId('user'),
         name,
         passwordHash: createPasswordHash(password),
+        favorites: [],
         createdAt: new Date().toISOString()
       };
       const token = makeToken();
@@ -339,6 +357,7 @@ async function handleApi(req, res) {
       if (!existing || !verifyPassword(password, existing.passwordHash)) {
         return sendJson(res, 401, { error: 'Name or password is incorrect.' });
       }
+      existing.favorites ||= [];
       const token = makeToken();
       db.sessions.push({
         token,
@@ -373,13 +392,47 @@ async function handleApi(req, res) {
       if (db.draft.players.includes(user.id)) return sendJson(res, 200, enrichedState(db, user));
       if (db.draft.players.length >= MAX_PLAYERS) return sendJson(res, 400, { error: 'The draft room is full.' });
       db.draft.players.push(user.id);
+      if (!db.draft.commissionerId) db.draft.commissionerId = user.id;
+      writeDb(db);
+      return sendJson(res, 200, enrichedState(db, user));
+    }
+
+    if (route === 'POST /api/order') {
+      const commissionerId = db.draft.commissionerId || db.draft.players[0] || null;
+      if (user.id !== commissionerId) return sendJson(res, 403, { error: 'Only the commissioner can change the order.' });
+      if (db.draft.started) return sendJson(res, 400, { error: 'You cannot change the order after the draft starts.' });
+      const body = await parseBody(req);
+      const nextPlayers = Array.isArray(body.players) ? body.players.map(String) : [];
+      if (nextPlayers.length !== db.draft.players.length) return sendJson(res, 400, { error: 'The draft order must include every joined player.' });
+      const currentSet = new Set(db.draft.players);
+      const nextSet = new Set(nextPlayers);
+      if (nextSet.size !== nextPlayers.length) return sendJson(res, 400, { error: 'Each player can only appear once in the order.' });
+      if (nextPlayers.some(playerId => !currentSet.has(playerId)) || nextSet.size !== currentSet.size) {
+        return sendJson(res, 400, { error: 'The draft order can only use players already in the room.' });
+      }
+      db.draft.players = nextPlayers;
+      writeDb(db);
+      return sendJson(res, 200, enrichedState(db, user));
+    }
+
+    if (route === 'POST /api/favorites') {
+      const body = await parseBody(req);
+      const teamName = String(body.team || '').trim();
+      const team = TEAMS.find(item => item.name.toLowerCase() === teamName.toLowerCase());
+      if (!team) return sendJson(res, 404, { error: 'That team is not in the draft pool.' });
+      user.favorites ||= [];
+      const hasFavorite = user.favorites.includes(team.name);
+      const shouldFavorite = typeof body.favorite === 'boolean' ? body.favorite : !hasFavorite;
+      if (shouldFavorite && !hasFavorite) user.favorites.push(team.name);
+      if (!shouldFavorite && hasFavorite) user.favorites = user.favorites.filter(item => item !== team.name);
       writeDb(db);
       return sendJson(res, 200, enrichedState(db, user));
     }
 
     if (route === 'POST /api/start') {
+      const commissionerId = db.draft.commissionerId || db.draft.players[0] || null;
       if (db.draft.started) return sendJson(res, 400, { error: 'The draft has already started.' });
-      if (db.draft.players[0] !== user.id) return sendJson(res, 403, { error: 'Only the first player/commissioner can start the draft.' });
+      if (commissionerId !== user.id) return sendJson(res, 403, { error: 'Only the commissioner can start the draft.' });
       if (db.draft.players.length !== MAX_PLAYERS) return sendJson(res, 400, { error: 'You need four players before starting.' });
       db.draft.started = true;
       db.draft.completed = false;
@@ -414,9 +467,11 @@ async function handleApi(req, res) {
     }
 
     if (route === 'POST /api/reset') {
-      if (db.draft.players[0] !== user.id) return sendJson(res, 403, { error: 'Only the commissioner can reset the draft.' });
+      const commissionerId = db.draft.commissionerId || db.draft.players[0] || null;
+      if (commissionerId !== user.id) return sendJson(res, 403, { error: 'Only the commissioner can reset the draft.' });
       db.draft = defaultDb().draft;
       db.draft.players = [user.id];
+      db.draft.commissionerId = user.id;
       writeDb(db);
       return sendJson(res, 200, enrichedState(db, user));
     }
