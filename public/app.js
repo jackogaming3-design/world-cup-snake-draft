@@ -10,6 +10,7 @@ let filters = { search: '', group: 'all', availability: 'available' };
 let pollTimer = null;
 let soundEnabled = localStorage.getItem(SOUND_KEY) !== 'off';
 let audioContext = null;
+let customAudio = null;
 let lastTurnKey = '';
 
 const escapeHtml = (value = '') => String(value)
@@ -25,8 +26,7 @@ function notify(message) {
   setTimeout(() => toast.classList.remove('show'), 2800);
 }
 
-function playTurnSound() {
-  if (!soundEnabled) return;
+function playGeneratedTurnSound() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -56,7 +56,20 @@ function playTurnSound() {
       oscillator.stop(start + 0.22);
     });
   } catch (err) {
-    console.warn('Turn sound could not play:', err);
+    console.warn('Generated turn sound could not play:', err);
+  }
+}
+
+function playTurnSound() {
+  if (!soundEnabled) return;
+  try {
+    customAudio ||= new Audio('/draft-alert.mp3');
+    customAudio.volume = 0.75;
+    customAudio.currentTime = 0;
+    const playPromise = customAudio.play();
+    if (playPromise?.catch) playPromise.catch(() => playGeneratedTurnSound());
+  } catch (err) {
+    playGeneratedTurnSound();
   }
 }
 
@@ -236,6 +249,7 @@ function renderDashboard() {
       </aside>
       <section class="main-board">
         ${renderDraftBoard()}
+        ${renderScoreboardPanel()}
         ${renderTeamsPanel()}
       </section>
     </section>
@@ -378,6 +392,139 @@ function renderDraftBoard() {
   `;
 }
 
+function formatDate(value) {
+  if (!value) return 'Not synced yet';
+  try {
+    return new Date(value).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  } catch {
+    return value;
+  }
+}
+
+function renderScoreboardPanel() {
+  const { draft, scoreboard } = state;
+  const playerScores = scoreboard?.playerScores || [];
+  const results = scoreboard?.results || [];
+  const draftedCount = draft.picks.length;
+  return `
+    <section class="panel scoreboard-panel" style="margin-top:18px;">
+      <div class="section-header">
+        <div>
+          <h2>Live scoreboard</h2>
+          <p class="panel-copy">Scoring is simple: win = 3, draw = 1, loss = 0. Picks stay locked; results only update the scores.</p>
+        </div>
+        <div class="score-rules">
+          <span>W 3</span><span>D 1</span><span>L 0</span>
+        </div>
+      </div>
+
+      ${draftedCount === 0 ? '<p class="panel-copy">No teams have been drafted yet. Once picks are locked, they’ll show here with their points.</p>' : `
+        <div class="scoreboard-table-wrap">
+          <table class="scoreboard-table">
+            <thead>
+              <tr>
+                <th>Rank</th>
+                <th>Player</th>
+                <th>Teams</th>
+                <th>Pts</th>
+                <th>GD</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${playerScores.map(row => `
+                <tr>
+                  <td>#${row.rank}</td>
+                  <td><strong>${escapeHtml(row.playerName)}</strong></td>
+                  <td>
+                    <div class="score-team-list">
+                      ${row.teams.length ? row.teams.map(team => `
+                        <span class="score-team-chip" title="${team.wins}W ${team.draws}D ${team.losses}L">
+                          <span>${team.flag}</span>${escapeHtml(team.team)} <strong>${team.points}</strong>
+                        </span>
+                      `).join('') : '<span class="muted">No picks yet</span>'}
+                    </div>
+                  </td>
+                  <td class="score-big">${row.totalPoints}</td>
+                  <td>${row.totalGoalDifference > 0 ? '+' : ''}${row.totalGoalDifference}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `}
+
+      <div class="results-meta">
+        <span>Results saved: <strong>${results.length}</strong></span>
+        <span>Last update: <strong>${escapeHtml(formatDate(scoreboard?.lastUpdated))}</strong></span>
+        <span>Source: <strong>${escapeHtml(scoreboard?.source || 'manual')}</strong></span>
+      </div>
+
+      ${draft.canManageResults ? renderResultsManager() : ''}
+      ${renderRecentResults(results)}
+    </section>
+  `;
+}
+
+function renderResultsManager() {
+  const teams = state.draft.teams.map(team => team.name).sort((a, b) => a.localeCompare(b));
+  const options = teams.map(team => `<option value="${escapeHtml(team)}">${escapeHtml(team)}</option>`).join('');
+  return `
+    <div class="results-manager">
+      <h3>Commissioner result update</h3>
+      <p class="panel-copy">Use this to add a result manually, or sync automatically if you’ve set up the World Cup API key on Render.</p>
+      <form id="resultForm" class="result-form">
+        <label>
+          <span>Home team</span>
+          <select class="select" id="homeTeam" required>${options}</select>
+        </label>
+        <label>
+          <span>Score</span>
+          <input class="input score-input" id="homeScore" type="number" min="0" max="99" value="0" required />
+        </label>
+        <label>
+          <span>Away team</span>
+          <select class="select" id="awayTeam" required>${options}</select>
+        </label>
+        <label>
+          <span>Score</span>
+          <input class="input score-input" id="awayScore" type="number" min="0" max="99" value="0" required />
+        </label>
+        <label>
+          <span>Stage</span>
+          <input class="input" id="stage" value="Group stage" />
+        </label>
+        <label>
+          <span>Date</span>
+          <input class="input" id="playedAt" type="date" />
+        </label>
+        <button class="btn" type="submit">Save result</button>
+        <button class="btn secondary" type="button" data-action="sync-results">Sync results</button>
+      </form>
+    </div>
+  `;
+}
+
+function renderRecentResults(results) {
+  if (!results.length) return '<p class="panel-copy" style="margin-top:14px;">No match results saved yet.</p>';
+  return `
+    <div class="recent-results">
+      <h3>Recent results</h3>
+      <div class="results-list">
+        ${results.slice(0, 10).map(result => `
+          <div class="result-row">
+            <div>
+              <strong>${escapeHtml(result.homeTeam)} ${result.homeScore} - ${result.awayScore} ${escapeHtml(result.awayTeam)}</strong>
+              <span>${escapeHtml(result.stage || 'World Cup')} • ${escapeHtml(formatDate(result.playedAt))} • ${escapeHtml(result.source || 'manual')}</span>
+            </div>
+            ${state.draft.canManageResults ? `<button class="mini-btn" data-delete-result="${escapeHtml(result.id)}">Delete</button>` : ''}
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}
+
+
 function getFilteredTeams() {
   return state.draft.teams.filter(team => {
     const matchesSearch = !filters.search || team.name.toLowerCase().includes(filters.search.toLowerCase());
@@ -477,10 +624,17 @@ function bindDashboardEvents() {
           state = nextState;
           notify('Pick order saved.');
         }
+        if (action === 'sync-results') {
+          button.disabled = true;
+          notify('Syncing World Cup results...');
+          const nextState = await api('/api/results/sync', { method: 'POST' });
+          state = nextState;
+          notify(nextState.sync ? `Results synced: ${nextState.sync.saved} final fixtures checked.` : 'Results synced.');
+        }
         if (action === 'reset') {
-          const ok = window.confirm('Reset the entire draft and clear all picks?');
+          const ok = window.confirm('Reset the entire draft, all picks and all results? Only do this if you want a fresh draft.');
           if (!ok) return;
-          const nextState = await api('/api/reset', { method: 'POST' });
+          const nextState = await api('/api/reset?confirm=yes', { method: 'POST' });
           state = nextState;
           filters.availability = 'available';
           notify('Draft reset. Fresh room started.');
@@ -523,6 +677,54 @@ function bindDashboardEvents() {
         applyState(nextState);
         notify(`${team} drafted.`);
         filters.availability = 'available';
+      } catch (err) {
+        notify(err.message);
+      }
+    });
+  });
+
+
+  const resultForm = document.querySelector('#resultForm');
+  if (resultForm) {
+    resultForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const homeTeam = document.querySelector('#homeTeam').value;
+      const awayTeam = document.querySelector('#awayTeam').value;
+      const homeScore = document.querySelector('#homeScore').value;
+      const awayScore = document.querySelector('#awayScore').value;
+      const stage = document.querySelector('#stage').value;
+      const playedAtInput = document.querySelector('#playedAt').value;
+      if (homeTeam === awayTeam) {
+        notify('Pick two different teams.');
+        return;
+      }
+      try {
+        const nextState = await api('/api/result', {
+          method: 'POST',
+          body: JSON.stringify({ homeTeam, awayTeam, homeScore, awayScore, stage, playedAt: playedAtInput || undefined })
+        });
+        state = nextState;
+        notify('Result saved and scoreboard updated.');
+        renderDashboard();
+      } catch (err) {
+        notify(err.message);
+      }
+    });
+  }
+
+  document.querySelectorAll('[data-delete-result]').forEach(button => {
+    button.addEventListener('click', async () => {
+      const resultId = button.dataset.deleteResult;
+      const ok = window.confirm('Delete this result from the scoreboard?');
+      if (!ok) return;
+      try {
+        const nextState = await api('/api/result/delete', {
+          method: 'POST',
+          body: JSON.stringify({ resultId })
+        });
+        state = nextState;
+        notify('Result deleted.');
+        renderDashboard();
       } catch (err) {
         notify(err.message);
       }
